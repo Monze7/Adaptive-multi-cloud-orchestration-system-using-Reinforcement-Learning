@@ -150,7 +150,3 @@ To reproduce: install Python dependencies (see notebook), run `python run_simula
 ## Contact
 
 If you want a shorter version tailored to a specific conference format (ACM/IEEE/APA/Elsevier), tell me which format and I'll prepare it.
-
----
-
-*Generated on: 2026-02-11*
