@@ -103,9 +103,10 @@ with st.sidebar:
     st.markdown("---")
     st.markdown("### 📖 About")
     st.info("""
-    This dashboard demonstrates an **adaptive multi-cloud orchestration system** using **Q-Learning**.
-    
-    The RL agent learns to select optimal cloud providers (AWS, Azure, GCP) based on real-time metrics.
+    This dashboard compares **three algorithms** for cloud orchestration:
+    - 🤖 **Q-Learning** (off-policy RL)
+    - 🧮 **SARSA** (on-policy RL)
+    - 📏 **Rule-Based** (static baseline)
     """)
 
 # Generate or load data
@@ -146,18 +147,38 @@ def apply_drift(data, heuristic_policy, drift_strength=0.1):
     
     return drifted_data
 
+def compute_reward(provider_perf, user_priorities):
+    """Unified reward calculation."""
+    return (
+        (1.0 - provider_perf['Norm_Cost']) * user_priorities['cost_weight'] +
+        (1.0 - provider_perf['Norm_Latency']) * user_priorities['latency_weight'] +
+        provider_perf['Availability'] * user_priorities['availability_weight']
+    )
+
+def select_action_eps_greedy(q_table, region, possible_actions, exploration_rate):
+    """Epsilon-greedy action selection."""
+    if np.random.rand() < exploration_rate:
+        return np.random.choice(possible_actions)
+    qs = {a: q_table.get((region, a), 0.5) for a in possible_actions}
+    return max(qs, key=qs.get)
+
 def run_simulation(static_data, algorithm_type, n_episodes, user_priorities, enable_drift):
-    """Run RL or Rule-Based simulation"""
-    q_table = collections.defaultdict(lambda: 0.5)
+    """
+    Run simulation for algorithm_type in ['Q-Learning', 'SARSA', 'Rule-Based'].
+    Q-Learning: off-policy TD — update uses max Q of next state.
+    SARSA: on-policy TD — update uses Q of actual next action chosen by same policy.
+    """
+    q_table = collections.defaultdict(lambda: 0.5)  # optimistic init
     avg_rewards = []
     cumulative_reward = 0
-    
+
     exploration_rate = 1.0
     exploration_decay = 0.997
     min_exploration_rate = 0.02
-    learning_rate = 0.1
-    
-    # Determine heuristic policy
+    learning_rate = 0.12
+    discount_factor = 0.92
+
+    # Determine static heuristic policy
     static_data['Score'] = (
         static_data['Norm_Cost'] * user_priorities['cost_weight'] +
         static_data['Norm_Latency'] * user_priorities['latency_weight'] +
@@ -165,50 +186,79 @@ def run_simulation(static_data, algorithm_type, n_episodes, user_priorities, ena
     )
     best_indices = static_data.groupby('Region')['Score'].idxmin()
     heuristic_policy = static_data.loc[best_indices].set_index('Region')['Cloud Provider'].to_dict()
-    
+
     current_real_data = static_data.copy()
     noise = np.random.normal(0, 0.05, size=len(current_real_data))
     current_real_data['Norm_Cost'] = np.clip(current_real_data['Norm_Cost'] + noise, 0, 1)
-    
+    possible_actions = current_real_data['Cloud Provider'].unique()
+
+    # SARSA: pick initial state-action before loop
+    if algorithm_type == 'SARSA':
+        si = np.random.randint(0, len(current_real_data))
+        sarsa_region = current_real_data.iloc[si]['Region']
+        sarsa_action = select_action_eps_greedy(q_table, sarsa_region, possible_actions, exploration_rate)
+
     for episode in range(n_episodes):
         if enable_drift and episode > 0 and episode % 500 == 0:
             current_real_data = apply_drift(current_real_data, heuristic_policy, drift_strength=0.12)
-        
-        state_idx = np.random.randint(0, len(current_real_data))
-        state_row = current_real_data.iloc[state_idx]
-        region = state_row['Region']
-        
-        possible_actions = current_real_data['Cloud Provider'].unique()
-        
-        if algorithm_type == 'RL':
-            if np.random.rand() < exploration_rate:
-                action = np.random.choice(possible_actions)
-            else:
-                qs = {prov: q_table.get((region, prov), 0.5) for prov in possible_actions}
-                action = max(qs, key=qs.get)
-        else:
+            possible_actions = current_real_data['Cloud Provider'].unique()
+
+        if algorithm_type == 'Rule-Based':
+            idx = np.random.randint(0, len(current_real_data))
+            region = current_real_data.iloc[idx]['Region']
             action = heuristic_policy[region]
-        
-        provider_perf = current_real_data[
-            (current_real_data['Region'] == region) & 
-            (current_real_data['Cloud Provider'] == action)
-        ].sample(1).iloc[0]
-        
-        reward = (
-            (1.0 - provider_perf['Norm_Cost']) * user_priorities['cost_weight'] +
-            (1.0 - provider_perf['Norm_Latency']) * user_priorities['latency_weight'] +
-            (provider_perf['Availability']) * user_priorities['availability_weight']
-        )
-        
-        cumulative_reward += reward
-        avg_rewards.append(cumulative_reward / (episode + 1))
-        
-        if algorithm_type == 'RL':
+            perf = current_real_data[
+                (current_real_data['Region'] == region) &
+                (current_real_data['Cloud Provider'] == action)
+            ].sample(1).iloc[0]
+            reward = compute_reward(perf, user_priorities)
+            cumulative_reward += reward
+            avg_rewards.append(cumulative_reward / (episode + 1))
+
+        elif algorithm_type == 'Q-Learning':
+            idx = np.random.randint(0, len(current_real_data))
+            region = current_real_data.iloc[idx]['Region']
+            action = select_action_eps_greedy(q_table, region, possible_actions, exploration_rate)
+            perf = current_real_data[
+                (current_real_data['Region'] == region) &
+                (current_real_data['Cloud Provider'] == action)
+            ].sample(1).iloc[0]
+            reward = compute_reward(perf, user_priorities)
+            # Next state (random transition)
+            nidx = np.random.randint(0, len(current_real_data))
+            next_region = current_real_data.iloc[nidx]['Region']
+            max_next_q = max(q_table.get((next_region, a), 0.5) for a in possible_actions)
             current_q = q_table[(region, action)]
-            new_q = current_q + learning_rate * (reward - current_q)
-            q_table[(region, action)] = new_q
+            q_table[(region, action)] = current_q + learning_rate * (
+                reward + discount_factor * max_next_q - current_q
+            )
+            cumulative_reward += reward
+            avg_rewards.append(cumulative_reward / (episode + 1))
             exploration_rate = max(min_exploration_rate, exploration_rate * exploration_decay)
-    
+
+        elif algorithm_type == 'SARSA':
+            region = sarsa_region
+            action = sarsa_action
+            perf = current_real_data[
+                (current_real_data['Region'] == region) &
+                (current_real_data['Cloud Provider'] == action)
+            ].sample(1).iloc[0]
+            reward = compute_reward(perf, user_priorities)
+            # Next state + action chosen by SAME policy (on-policy)
+            nidx = np.random.randint(0, len(current_real_data))
+            next_region = current_real_data.iloc[nidx]['Region']
+            next_action = select_action_eps_greedy(q_table, next_region, possible_actions, exploration_rate)
+            current_q = q_table[(region, action)]
+            next_q = q_table.get((next_region, next_action), 0.5)
+            q_table[(region, action)] = current_q + learning_rate * (
+                reward + discount_factor * next_q - current_q
+            )
+            sarsa_region = next_region
+            sarsa_action = next_action
+            cumulative_reward += reward
+            avg_rewards.append(cumulative_reward / (episode + 1))
+            exploration_rate = max(min_exploration_rate, exploration_rate * exploration_decay)
+
     return {
         'avg_reward': avg_rewards[-1],
         'history': avg_rewards,
@@ -242,20 +292,25 @@ with tab1:
         progress_bar = st.progress(0)
         status_text = st.empty()
         
-        # Run RL simulation
-        status_text.text("🤖 Training RL Agent...")
-        progress_bar.progress(25)
-        rl_result = run_simulation(df, 'RL', n_episodes, user_priorities, enable_drift)
+        # Run Q-Learning simulation
+        status_text.text("🤖 Training Q-Learning Agent...")
+        progress_bar.progress(10)
+        ql_result = run_simulation(df, 'Q-Learning', n_episodes, user_priorities, enable_drift)
         
-        progress_bar.progress(50)
+        progress_bar.progress(40)
+        
+        # Run SARSA simulation
+        status_text.text("🧮 Training SARSA Agent...")
+        sarsa_result = run_simulation(df, 'SARSA', n_episodes, user_priorities, enable_drift)
+        
+        progress_bar.progress(70)
         
         # Run Rule-Based simulation
         status_text.text("📏 Running Rule-Based Baseline...")
-        progress_bar.progress(75)
         rule_result = run_simulation(df, 'Rule-Based', n_episodes, user_priorities, enable_drift)
         
         progress_bar.progress(100)
-        status_text.text("✅ Simulation Complete!")
+        status_text.text("✅ All Simulations Complete!")
         time.sleep(0.5)
         progress_bar.empty()
         status_text.empty()
@@ -265,28 +320,30 @@ with tab1:
         st.markdown('<h2 class="sub-header">📈 Results</h2>', unsafe_allow_html=True)
         
         # Metrics
-        col1, col2, col3, col4 = st.columns(4)
+        col1, col2, col3, col4, col5 = st.columns(5)
         
-        improvement = ((rl_result['avg_reward'] - rule_result['avg_reward']) / rule_result['avg_reward']) * 100
+        ql_improvement    = ((ql_result['avg_reward']    - rule_result['avg_reward']) / rule_result['avg_reward']) * 100
+        sarsa_improvement = ((sarsa_result['avg_reward'] - rule_result['avg_reward']) / rule_result['avg_reward']) * 100
         
         with col1:
-            st.metric("🤖 RL Agent Reward", f"{rl_result['avg_reward']:.4f}", delta=f"+{improvement:.2f}%")
-        
+            st.metric("🤖 Q-Learning Reward", f"{ql_result['avg_reward']:.4f}", delta=f"{ql_improvement:+.2f}%")
         with col2:
-            st.metric("📏 Rule-Based Reward", f"{rule_result['avg_reward']:.4f}")
-        
+            st.metric("🧮 SARSA Reward", f"{sarsa_result['avg_reward']:.4f}", delta=f"{sarsa_improvement:+.2f}%")
         with col3:
-            st.metric("📊 Improvement", f"{improvement:.2f}%", delta="Better" if improvement > 0 else "Worse")
-        
+            st.metric("📏 Rule-Based Reward", f"{rule_result['avg_reward']:.4f}")
         with col4:
-            st.metric("🎯 Episodes Trained", f"{n_episodes:,}")
+            st.metric("📊 QL Improvement", f"{ql_improvement:.2f}%")
+        with col5:
+            st.metric("📊 SARSA Improvement", f"{sarsa_improvement:.2f}%")
         
         # Success message
-        if improvement > 0:
+        best_imp = max(ql_improvement, sarsa_improvement)
+        best_alg = "Q-Learning" if ql_improvement >= sarsa_improvement else "SARSA"
+        if best_imp > 0:
             st.markdown(f"""
             <div class="success-box">
-                <strong>🎉 Success!</strong> The RL agent outperformed the rule-based approach by <strong>{improvement:.2f}%</strong>!
-                This demonstrates the power of adaptive learning in dynamic cloud environments.
+                <strong>🎉 Success!</strong> <strong>{best_alg}</strong> outperformed Rule-Based by <strong>{best_imp:.2f}%</strong>!
+                Both RL algorithms adapt to dynamic cloud conditions, unlike the static rule-based policy.
             </div>
             """, unsafe_allow_html=True)
         
@@ -294,15 +351,16 @@ with tab1:
         st.markdown("---")
         st.markdown("### 📉 Learning Curves")
         
-        fig, ax = plt.subplots(figsize=(12, 6))
+        fig, ax = plt.subplots(figsize=(13, 6))
         
         episodes = list(range(n_episodes))
-        ax.plot(episodes, rl_result['history'], label='RL Agent', linewidth=2, color='#1f77b4')
-        ax.plot(episodes, rule_result['history'], label='Rule-Based', linewidth=2, color='#ff7f0e', linestyle='--')
+        ax.plot(episodes, ql_result['history'],    label='Q-Learning (off-policy)', linewidth=2.5, color='#1f77b4')
+        ax.plot(episodes, sarsa_result['history'], label='SARSA (on-policy)',       linewidth=2.5, color='#2ca02c', linestyle='-.')
+        ax.plot(episodes, rule_result['history'],  label='Rule-Based baseline',     linewidth=2,   color='#d62728', linestyle='--')
         
         ax.set_xlabel('Episode', fontsize=12)
-        ax.set_ylabel('Average Reward', fontsize=12)
-        ax.set_title('RL vs Rule-Based Performance Over Time', fontsize=14, fontweight='bold')
+        ax.set_ylabel('Cumulative Average Reward', fontsize=12)
+        ax.set_title('Q-Learning vs SARSA vs Rule-Based — Performance Over Time', fontsize=14, fontweight='bold')
         ax.legend(fontsize=11)
         ax.grid(True, alpha=0.3)
         
@@ -314,13 +372,12 @@ with tab1:
         
         fig, ax = plt.subplots(figsize=(10, 6))
         
-        algorithms = ['RL Agent', 'Rule-Based']
-        rewards = [rl_result['avg_reward'], rule_result['avg_reward']]
-        colors = ['#2ecc71', '#e74c3c']
+        algorithms = ['Q-Learning', 'SARSA', 'Rule-Based']
+        rewards = [ql_result['avg_reward'], sarsa_result['avg_reward'], rule_result['avg_reward']]
+        colors = ['#1f77b4', '#2ca02c', '#d62728']
         
-        bars = ax.bar(algorithms, rewards, color=colors, alpha=0.7, edgecolor='black', linewidth=2)
+        bars = ax.bar(algorithms, rewards, color=colors, alpha=0.8, edgecolor='black', linewidth=1.5)
         
-        # Add value labels on bars
         for bar in bars:
             height = bar.get_height()
             ax.text(bar.get_x() + bar.get_width()/2., height,
@@ -328,7 +385,7 @@ with tab1:
                    ha='center', va='bottom', fontsize=12, fontweight='bold')
         
         ax.set_ylabel('Average Reward', fontsize=12)
-        ax.set_title('Final Performance Comparison', fontsize=14, fontweight='bold')
+        ax.set_title('Final Performance Comparison — All Algorithms', fontsize=14, fontweight='bold')
         ax.set_ylim(0, max(rewards) * 1.2)
         ax.grid(True, alpha=0.3, axis='y')
         
@@ -336,8 +393,9 @@ with tab1:
         plt.close()
         
         # Store results in session state
-        st.session_state['rl_result'] = rl_result
-        st.session_state['rule_result'] = rule_result
+        st.session_state['ql_result']    = ql_result
+        st.session_state['sarsa_result'] = sarsa_result
+        st.session_state['rule_result']  = rule_result
         st.session_state['df'] = df
 
 with tab2:
@@ -400,47 +458,42 @@ with tab2:
 with tab3:
     st.markdown('<h2 class="sub-header">🧠 Q-Values & Policy</h2>', unsafe_allow_html=True)
     
-    if 'rl_result' in st.session_state:
-        q_table = st.session_state['rl_result']['q_table']
+    if 'ql_result' in st.session_state:
+        st.markdown("### 📊 Learned Q-Values — Q-Learning vs SARSA")
+        st.info("Q-values represent the expected reward for each (region, provider) pair. Higher = better. Compare how Q-Learning and SARSA converge differently.")
         
-        st.markdown("### 📊 Learned Q-Values")
-        st.info("Q-values represent the expected reward for choosing each cloud provider in each region. Higher values = better choices.")
+        algo_results = {
+            '🤖 Q-Learning': st.session_state['ql_result']['q_table'],
+            '🧮 SARSA':      st.session_state['sarsa_result']['q_table']
+        }
         
-        # Convert Q-table to DataFrame
-        q_data = []
-        for (region, provider), q_value in q_table.items():
-            q_data.append({'Region': region, 'Provider': provider, 'Q-Value': q_value})
-        
-        q_df = pd.DataFrame(q_data)
-        
-        if len(q_df) > 0:
-            # Pivot table for heatmap
-            q_pivot = q_df.pivot(index='Region', columns='Provider', values='Q-Value')
+        for algo_name, q_table in algo_results.items():
+            st.markdown(f"#### {algo_name}")
+            q_data = [
+                {'Region': region, 'Provider': provider, 'Q-Value': qv}
+                for (region, provider), qv in q_table.items()
+            ]
+            q_df = pd.DataFrame(q_data)
             
-            fig, ax = plt.subplots(figsize=(10, 6))
-            sns.heatmap(q_pivot, annot=True, fmt='.3f', cmap='RdYlGn', ax=ax, 
-                       cbar_kws={'label': 'Q-Value'}, linewidths=1, linecolor='black')
-            ax.set_title('Q-Values Heatmap: Provider Selection by Region', fontsize=14, fontweight='bold')
-            ax.set_xlabel('Cloud Provider', fontsize=12)
-            ax.set_ylabel('Region', fontsize=12)
-            st.pyplot(fig)
-            plt.close()
-            
-            st.markdown("### 🎯 Optimal Policy")
-            st.markdown("Based on learned Q-values, here's the recommended provider for each region:")
-            
-            best_policy = q_df.loc[q_df.groupby('Region')['Q-Value'].idxmax()]
-            
-            for _, row in best_policy.iterrows():
-                col1, col2, col3 = st.columns([2, 2, 1])
-                with col1:
-                    st.markdown(f"**🌍 {row['Region']}**")
-                with col2:
-                    st.markdown(f"**☁️ {row['Provider']}**")
-                with col3:
-                    st.markdown(f"**📊 {row['Q-Value']:.3f}**")
-        else:
-            st.warning("No Q-values available yet. Run a simulation first!")
+            if len(q_df) > 0:
+                q_pivot = q_df.pivot(index='Region', columns='Provider', values='Q-Value')
+                fig, ax = plt.subplots(figsize=(10, 5))
+                sns.heatmap(q_pivot, annot=True, fmt='.3f', cmap='RdYlGn', ax=ax,
+                           cbar_kws={'label': 'Q-Value'}, linewidths=1, linecolor='black')
+                ax.set_title(f'{algo_name} — Q-Value Heatmap by Region & Provider', fontsize=13, fontweight='bold')
+                ax.set_xlabel('Cloud Provider', fontsize=11)
+                ax.set_ylabel('Region', fontsize=11)
+                st.pyplot(fig)
+                plt.close()
+                
+                best_policy = q_df.loc[q_df.groupby('Region')['Q-Value'].idxmax()]
+                st.markdown(f"**Optimal Policy ({algo_name}):**")
+                for _, row in best_policy.iterrows():
+                    col1, col2, col3 = st.columns([2, 2, 1])
+                    with col1: st.markdown(f"🌍 **{row['Region']}**")
+                    with col2: st.markdown(f"☁️ **{row['Provider']}**")
+                    with col3: st.markdown(f"📊 **{row['Q-Value']:.3f}**")
+            st.markdown("---")
     else:
         st.warning("⚠️ Please run a simulation first to see Q-values!")
 
@@ -452,7 +505,7 @@ with tab4:
     The predictor uses the trained Q-Learning model to make intelligent recommendations.
     """)
     
-    if 'rl_result' not in st.session_state:
+    if 'ql_result' not in st.session_state:
         st.warning("⚠️ Please run a simulation first to train the model!")
         st.info("👈 Go to the 'Live Simulation' tab and click 'Run Simulation' to train the AI model.")
     else:
@@ -515,7 +568,7 @@ with tab4:
             """)
         
         if st.button("🔮 Predict Optimal Provider", type="primary", use_container_width=True):
-            q_table = st.session_state['rl_result']['q_table']
+            q_table = st.session_state['ql_result']['q_table']
             df = st.session_state.get('df', generate_cloud_data())
             
             # Get Q-values for the selected region
@@ -743,43 +796,36 @@ with tab5:
     These insights are derived from analyzing patterns learned across thousands of episodes.
     """)
     
-    if 'rl_result' not in st.session_state or 'df' not in st.session_state:
+    if 'ql_result' not in st.session_state or 'df' not in st.session_state:
         st.warning("⚠️ Please run a simulation first to generate recommendations!")
         st.info("👈 Go to the 'Live Simulation' tab and click 'Run Simulation' to train the model.")
     else:
-        q_table = st.session_state['rl_result']['q_table']
+        q_table = st.session_state['ql_result']['q_table']
         df = st.session_state['df']
-        rl_result = st.session_state['rl_result']
+        ql_result   = st.session_state['ql_result']
+        sarsa_result = st.session_state['sarsa_result']
         rule_result = st.session_state['rule_result']
         
         st.markdown("---")
         st.markdown("### 🎯 Model Performance Summary")
         
-        col1, col2, col3 = st.columns(3)
+        col1, col2, col3, col4 = st.columns(4)
         
-        improvement = ((rl_result['avg_reward'] - rule_result['avg_reward']) / rule_result['avg_reward']) * 100
+        ql_imp    = ((ql_result['avg_reward']    - rule_result['avg_reward']) / rule_result['avg_reward']) * 100
+        sarsa_imp = ((sarsa_result['avg_reward'] - rule_result['avg_reward']) / rule_result['avg_reward']) * 100
         
         with col1:
-            st.metric(
-                "🤖 RL Model Performance",
-                f"{rl_result['avg_reward']:.4f}",
-                delta=f"+{improvement:.1f}% vs baseline"
-            )
-        
+            st.metric("🤖 Q-Learning", f"{ql_result['avg_reward']:.4f}", delta=f"{ql_imp:+.1f}% vs baseline")
         with col2:
-            st.metric(
-                "📚 Training Episodes",
-                f"{n_episodes:,}",
-                delta="Completed"
-            )
-        
+            st.metric("🧮 SARSA", f"{sarsa_result['avg_reward']:.4f}", delta=f"{sarsa_imp:+.1f}% vs baseline")
         with col3:
-            confidence = min(100, 50 + (improvement / 2))
-            st.metric(
-                "🎯 Model Confidence",
-                f"{confidence:.0f}%",
-                delta="Ready for deployment"
-            )
+            st.metric("📚 Training Episodes", f"{n_episodes:,}", delta="Completed")
+        with col4:
+            best_imp = max(ql_imp, sarsa_imp)
+            confidence = min(100, 50 + (best_imp / 2))
+            st.metric("🎯 Model Confidence", f"{confidence:.0f}%", delta="Ready for deployment")
+        
+        improvement = ql_imp  # used for downstream Actionable Recommendations logic
         
         st.markdown("---")
         st.markdown("### 🌍 Regional Recommendations")
